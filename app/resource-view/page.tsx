@@ -1,474 +1,385 @@
 "use client";
 
-import React, { useEffect, useState, Suspense } from 'react';
-import { useRouter, useSearchParams } from 'next/navigation';
-import Navbar from '@/components/Navbar';
-import Footer from '@/components/Footer';
-import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { fetchResources } from '@/lib/firebaseClient';
+import { Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  FileX,
+  Link2,
+  Loader2,
+  Lock,
+  RotateCw,
+} from "lucide-react";
+import Navbar from "@/components/Navbar";
+import Footer from "@/components/Footer";
+import { Button } from "@/components/ui/button";
+import { ResourceCard } from "@/components/resources/ResourceCard";
+import { useAuth } from "@/contexts/AuthContext";
+import { lastSearch, loadResource, loadResources } from "@/lib/resourceClient";
+import {
+  YEARS,
+  compareTitles,
+  searchHref,
+  topicOf,
+  typeFromValue,
+  viewableOf,
+  type Resource,
+} from "@/lib/resources";
+import { cn } from "@/lib/utils";
 
-const ResourceViewContent: React.FC = () => {
+type Status = "loading" | "ready" | "missing" | "error";
+
+function ResourceView() {
   const router = useRouter();
-  const searchParams = useSearchParams();
-  
-  const [resource, setResource] = useState<any>(null);
-  const [searchState, setSearchState] = useState<any>(null);
-  const [exactTagResources, setExactTagResources] = useState<any[]>([]);
-  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const params = useSearchParams();
+  const id = params.get("id");
+  const { user, loading: authLoading, signIn } = useAuth();
+
+  const [resource, setResource] = useState<Resource | null>(null);
+  const [status, setStatus] = useState<Status>("loading");
+  const [attempt, setAttempt] = useState(0);
+  const [related, setRelated] = useState<Resource[]>([]);
+  const [active, setActive] = useState(0);
+  const [copied, setCopied] = useState(false);
+  const [backHref, setBackHref] = useState<string | null>(null);
+
+  useEffect(() => setBackHref(lastSearch()), []);
 
   useEffect(() => {
-    // Get resource data from sessionStorage
-    const storedSearchState = sessionStorage.getItem('resourceSearchState');
-    console.log('Stored search state:', storedSearchState);
-    
-    if (storedSearchState) {
-      const parsedState = JSON.parse(storedSearchState);
-      setSearchState(parsedState);
-      console.log('Parsed search state:', parsedState);
-      
-      // Get resource ID from URL
-      const resourceId = searchParams.get('id');
-      console.log('Resource ID from URL:', resourceId);
-      
-      if (resourceId && parsedState.results) {
-        console.log('Looking for resource with ID:', resourceId);
-        console.log('Available results:', parsedState.results);
-        console.log('Result IDs:', parsedState.results.map((r: any) => r.id));
-        
-        const foundResource = parsedState.results.find((r: any) => 
-          String(r.id) === String(resourceId) || r.id === resourceId
-        );
-        console.log('Found resource:', foundResource);
-        
-        if (foundResource) {
-          setResource(foundResource);
-        } else {
-          console.error('Resource not found with ID:', resourceId);
-          console.error('Available IDs:', parsedState.results.map((r: any) => r.id));
-        }
-      }
-    } else {
-      console.log('No stored search state found');
+    if (!user) return;
+    if (!id) {
+      setStatus("missing");
+      return;
     }
-  }, [searchParams]);
-
-  const handleBack = () => {
-    // Store the complete search state before going back
-    if (searchState) {
-      sessionStorage.setItem('resourceSearchState', JSON.stringify(searchState));
-    }
-    router.push('/resource');
-  };
-
-  const fetchSimilarResources = async () => {
-    if (!resource || !searchState) return;
-
-    console.log('Using original search results as similar resources:', {
-      resourceId: resource.id,
-      resourceTitle: resource.title,
-      originalResultsCount: searchState.results?.length || 0
-    });
-    
-    // Use the original search results as similar resources, excluding the current resource
-    const similarResults = (searchState.results || [])
-      .filter((res: any) => {
-        // Exclude the current resource
-        return res.id !== resource.id;
+    let cancelled = false;
+    setActive(0);
+    setStatus("loading");
+    loadResource(id)
+      .then((r) => {
+        if (cancelled) return;
+        setResource(r);
+        setStatus(r ? "ready" : "missing");
       })
-      .map((res: any) => {
-        // All results from the same search have the same relevance
-        return {
-          ...res,
-          relevanceScore: 1.0
-        };
+      .catch(() => {
+        if (!cancelled) setStatus("error");
       });
+    return () => {
+      cancelled = true;
+    };
+  }, [user, id, attempt]);
 
-    console.log('Similar results from original search:', similarResults.length, 'items');
-    setExactTagResources(similarResults);
-  };
+  const type = typeFromValue(resource?.resource_type);
+  const topic = resource ? topicOf(resource) : null;
+  const yearSlug = YEARS.find((y) => y.value === resource?.year)?.slug;
+  const subjectHref = searchHref({ year: yearSlug, type: type?.slug, subject: topic?.name });
 
-  const countMatchingTags = (resourceTags: string[], searchTags: string[]): number => {
-    return resourceTags.filter((tag) => searchTags.includes(tag)).length;
-  };
-
-  const parseJsonSafely = (value: any, fallback: any = []) => {
-    if (Array.isArray(value)) {
-      if (value.length === 1 && typeof value[0] === 'string') {
-        try {
-          const parsed = JSON.parse(value[0]);
-          if (Array.isArray(parsed)) {
-            return parsed;
-          }
-        } catch (e) {
-          return value;
-        }
-      }
-      return value;
-    }
-    
-    if (typeof value === 'string') {
-      try {
-        let parsed = value;
-        
-        if (parsed.startsWith('"') && parsed.endsWith('"')) {
-          parsed = JSON.parse(parsed);
-        }
-        
-        if (typeof parsed === 'string' && parsed.startsWith('[') && parsed.endsWith(']')) {
-          parsed = JSON.parse(parsed);
-        }
-        
-        if (Array.isArray(parsed)) {
-          return parsed;
-        }
-        
-        if (typeof parsed === 'string' && parsed.includes(',')) {
-          return parsed.split(',').map((item: string) => 
-            item.trim().replace(/^["']|["']$/g, '')
-          );
-        }
-        
-        if (typeof parsed === 'string') {
-          return [parsed.trim().replace(/^["']|["']$/g, '')];
-        }
-        
-        return fallback;
-      } catch (error) {
-        return fallback;
-      }
-    }
-    return value || fallback;
-  };
-
-  const Thumbnail: React.FC<{ resource: any }> = ({ resource }) => {
-    const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
-    const fileUrl = resource.file_urls && Array.isArray(resource.file_urls) && resource.file_urls[0] ? resource.file_urls[0] : "/placeholder.svg";
-
-    // Check if this is 2nd year or higher based on search state
-    const isSecondYearOrHigher = searchState?.year === "2nd Year" || searchState?.year === "3rd Year" || searchState?.year === "4th Year";
-    
-    // For 2nd year+ resources, always show PDF icon instead of trying to load images
-    if (isSecondYearOrHigher) {
-      const numberInTitle = resource.title?.match(/\d+/)?.[0] || "";
-      return (
-        <div className="flex justify-center items-center h-32 bg-gray-100">
-          <div className="flex flex-col items-center">
-            <svg
-              className="w-10 h-10 text-red-500"
-              fill="currentColor"
-              viewBox="0 0 20 20"
-              xmlns="http://www.w3.org/2000/svg"
-            >
-              <path
-                fillRule="evenodd"
-                d="M4 4a2 2 0 012-2h4.586A2 2 0 0112 2.586L15.414 6A2 2 0 0116 7.414V16a2 2 0 01-2 2H6a2 2 0 01-2-2V4zm2 6a1 1 0 011-1h6a1 1 0 110 2H7a1 1 0 01-1-1zm1 3a1 1 0 100 2h6a1 1 0 100-2H7z"
-                clipRule="evenodd"
-              />
-            </svg>
-            <span className="mt-1 text-sm font-medium">{numberInTitle}</span>
-          </div>
-        </div>
-      );
-    }
-
-    if (isSafari) {
-      return (
-        <img
-          src={fileUrl}
-          className="w-full h-32 object-cover"
-          alt={resource.title || "Resource thumbnail"}
-        />
-      );
-    }
-
-    // All URLs are PDFs, so always show PDF icon
-    const numberInTitle = resource.title?.match(/\d+/)?.[0] || '';
-
-    return (
-      <div className="flex justify-center items-center h-32 bg-gray-100">
-        <div className="flex flex-col items-center">
-          <svg
-            className="w-10 h-10 text-red-500"
-            fill="currentColor"
-            viewBox="0 0 20 20"
-            xmlns="http://www.w3.org/2000/svg"
-          >
-            <path
-              fillRule="evenodd"
-              d="M4 4a2 2 0 012-2h4.586A2 2 0 0112 2.586L15.414 6A2 2 0 0116 7.414V16a2 2 0 01-2 2H6a2 2 0 01-2-2V4zm2 6a1 1 0 011-1h6a1 1 0 110 2H7a1 1 0 01-1-1zm1 3a1 1 0 100 2h6a1 1 0 100-2H7z"
-              clipRule="evenodd"
-            />
-          </svg>
-          <span className="mt-1 text-sm font-medium">{numberInTitle}</span>
-        </div>
-      </div>
-    );
-  };
+  // More from the same subject.
+  useEffect(() => {
+    if (!resource?.year || !resource.resource_type) return;
+    let cancelled = false;
+    loadResources(resource.year, resource.resource_type)
+      .then((all) => {
+        if (cancelled) return;
+        const mine = topicOf(resource).name;
+        setRelated(
+          all
+            .filter((r) => r.id !== resource.id && topicOf(r).name === mine)
+            .sort(compareTitles)
+            .slice(0, 8),
+        );
+      })
+      .catch(() => !cancelled && setRelated([]));
+    return () => {
+      cancelled = true;
+    };
+  }, [resource]);
 
   useEffect(() => {
-    if (resource && searchState) {
-      fetchSimilarResources();
-    }
-  }, [resource, searchState]);
+    if (resource) document.title = `${resource.title} | Acehive`;
+  }, [resource]);
 
-  if (!resource) {
+  const files = useMemo(() => resource?.file_urls ?? [], [resource]);
+  const current = files[Math.min(active, Math.max(files.length - 1, 0))];
+  const view = current ? viewableOf(current) : null;
+
+  const share = async () => {
+    const url = window.location.href;
+    try {
+      if (navigator.share && window.matchMedia("(pointer: coarse)").matches) {
+        await navigator.share({ title: resource?.title, url });
+        return;
+      }
+      await navigator.clipboard.writeText(url);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      /* cancelled */
+    }
+  };
+
+  const goBack = () => router.push(backHref ?? subjectHref);
+
+  /* ---------------- non-ready states ---------------- */
+  if (authLoading || !user || status !== "ready" || !resource) {
     return (
-      <div className="min-h-screen bg-gray-100">
-        <Navbar />
-        <div className="flex justify-center items-center py-12">
-          <div className="text-center">
-            <h2 className="text-2xl font-bold text-gray-900 mb-4">Resource not found</h2>
-            <Button onClick={handleBack} className="bg-gray-900 hover:bg-gray-800">
-              Back to Resources
-            </Button>
+      <Shell>
+        {authLoading || (user && status === "loading") ? (
+          <div className="space-y-4" aria-hidden="true">
+            <div className="h-4 w-40 animate-pulse rounded bg-gray-200" />
+            <div className="h-9 w-2/3 animate-pulse rounded bg-gray-200" />
+            <div className="h-[60vh] animate-pulse rounded-2xl bg-gray-200" />
           </div>
-        </div>
-        <Footer />
-      </div>
+        ) : (
+          <Notice
+            icon={!user ? <Lock className="h-7 w-7" /> : status === "error" ? <RotateCw className="h-7 w-7" /> : <FileX className="h-7 w-7" />}
+            title={
+              !user
+                ? "Sign in to view this paper"
+                : status === "error"
+                  ? "We couldn't load this resource"
+                  : "This resource isn't available"
+            }
+            text={
+              !user
+                ? "It's free and takes one click with your Google account."
+                : status === "error"
+                  ? "Check your connection and try again."
+                  : "It may have been moved or removed. Try finding it from the resources page."
+            }
+          >
+            {!user ? (
+              <Button onClick={signIn} className="bg-gray-900 hover:bg-gray-800">
+                Continue with Google
+              </Button>
+            ) : (
+              <div className="flex justify-center gap-2">
+                {status === "error" && (
+                  <Button onClick={() => setAttempt((a) => a + 1)} className="bg-gray-900 hover:bg-gray-800">
+                    Try again
+                  </Button>
+                )}
+                <Button asChild variant="outline">
+                  <Link href="/resource">Browse resources</Link>
+                </Button>
+              </div>
+            )}
+          </Notice>
+        )}
+      </Shell>
     );
   }
 
-  const parsedTags = parseJsonSafely(resource.tags, []);
-  const parsedFileUrls = parseJsonSafely(resource.file_urls, []);
-  
-  console.log('Resource data in resource-view:', {
-    resource,
-    parsedTags,
-    parsedFileUrls,
-    fileUrlsRaw: resource.file_urls
-  });
-
+  /* ---------------- page ---------------- */
   return (
-    <div className="min-h-screen bg-gray-100">
-      <Navbar />
+    <Shell>
+      <nav aria-label="Breadcrumb" className="mb-6 flex flex-wrap items-center gap-x-5 gap-y-3 text-sm">
+        <button
+          type="button"
+          onClick={goBack}
+          className="inline-flex items-center gap-1.5 rounded-full border border-gray-200 bg-white px-3.5 py-1.5 text-gray-900 hover:bg-gray-50"
+        >
+          <ArrowLeft className="h-4 w-4" /> Back to results
+        </button>
+        <ol className="flex flex-wrap items-center text-gray-500">
+          <li>
+            <Link href="/resource" className="hover:text-gray-900 hover:underline">
+              Resources
+            </Link>
+          </li>
+          {type && (
+            <li className="before:mx-2 before:content-['›']">
+              <Link href={searchHref({ year: yearSlug, type: type.slug })} className="hover:text-gray-900 hover:underline">
+                {resource.year} {type.label}
+              </Link>
+            </li>
+          )}
+          {topic && (
+            <li className="before:mx-2 before:content-['›']">
+              <Link href={subjectHref} className="hover:text-gray-900 hover:underline">
+                {topic.name}
+              </Link>
+            </li>
+          )}
+        </ol>
+      </nav>
 
-      {/* Header */}
-      <div className="bg-gray-900 text-white py-20 text-center">
-        <h1 className="text-5xl font-bold mb-4">{resource.title}</h1>
-        <p className="text-xl text-gray-300 max-w-4xl mx-auto px-4">
-          Explore this resource and discover similar materials
-        </p>
-      </div>
-
-      {/* Tags Section */}
-      <div className="bg-white py-8">
-        <div className="max-w-7xl mx-auto px-4">
-          <h3 className="text-2xl font-bold mb-4">Tags</h3>
-          <div className="flex flex-wrap gap-2">
-            {parsedTags && parsedTags.length > 0 && parsedTags.map((tag: string, index: number) => {
-              const colors = [
-                "bg-blue-100 text-blue-800 border-blue-200",
-                "bg-green-100 text-green-800 border-green-200", 
-                "bg-yellow-100 text-yellow-800 border-yellow-200"
-              ];
-              return (
-                <Badge
-                  key={index}
-                  variant="outline"
-                  className={`text-sm ${colors[index % 3]}`}
-                >
-                  {tag}
-                </Badge>
-              );
-            })}
-          </div>
-        </div>
-      </div>
-
-      {/* Content Section */}
-      <div className="bg-white py-8">
-        <div className="max-w-7xl mx-auto px-4">
-          <h3 className="text-2xl font-bold mb-6">Content</h3>
-          
-          <div className="bg-gray-50 rounded-lg p-6 mb-6">
-            <h4 className="text-xl font-semibold mb-4">
-              Introduction: <span className="font-normal text-lg">{resource.description}</span>
-            </h4>
-
-            {resource.bullet_points && resource.bullet_points.length > 0 && (
-              <ul className="list-disc list-inside space-y-2 mb-6">
-                {resource.bullet_points.map((point: string, index: number) => (
-                  <li key={index} className="font-semibold">{point}</li>
-                ))}
-              </ul>
+      <header className="mb-6 flex flex-wrap items-start justify-between gap-5">
+        <div className="min-w-0 flex-[1_1_420px]">
+          <div className="mb-2 flex flex-wrap gap-1.5">
+            {type && <span className="rounded-full bg-gray-900 px-2.5 py-0.5 text-xs text-white">{type.singular}</span>}
+            {resource.year && (
+              <span className="rounded-full border border-gray-200 bg-white px-2.5 py-0.5 text-xs text-gray-700">
+                {resource.year}
+              </span>
             )}
-
-            <h4 className="text-xl font-semibold mb-4">Resource:</h4>
-            <div className="space-y-4">
-              {parsedFileUrls.map((url: string, index: number) => (
-                <div key={index} className="w-full">
-                  {/* All URLs are PDFs, so always show PDF viewer */}
-                  {url.includes('docs.google.com/gview') ? (
-                    <div className="w-full">
-                      <div className="bg-gray-50 border rounded-lg p-6 text-center">
-                        <div className="mb-4">
-                          <svg
-                            className="w-16 h-16 text-red-500 mx-auto"
-                            fill="currentColor"
-                            viewBox="0 0 20 20"
-                            xmlns="http://www.w3.org/2000/svg"
-                          >
-                            <path
-                              fillRule="evenodd"
-                              d="M4 4a2 2 0 012-2h4.586A2 2 0 0112 2.586L15.414 6A2 2 0 0116 7.414V16a2 2 0 01-2 2H6a2 2 0 01-2-2V4zm2 6a1 1 0 011-1h6a1 1 0 110 2H7a1 1 0 01-1-1zm1 3a1 1 0 100 2h6a1 1 0 100-2H7z"
-                              clipRule="evenodd"
-                            />
-                          </svg>
-                        </div>
-                        <h4 className="text-lg font-semibold mb-2">Google Docs Document</h4>
-                        <p className="text-gray-600 mb-4">
-                          This document is hosted on Google Docs and cannot be embedded directly due to security restrictions.
-                        </p>
-                        <a
-                          href={url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 transition-colors"
-                        >
-                          <svg className="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
-                          </svg>
-                          Open Document in New Tab
-                        </a>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="h-[700px] overflow-y-auto w-full border rounded-lg">
-                      <iframe
-                        src={url}
-                        width="100%"
-                        height="100%"
-                        title={`PDF ${index + 1}`}
-                        className="rounded-lg"
-                      />
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
+            {topic && (
+              <span className="rounded-full border border-gray-200 bg-white px-2.5 py-0.5 text-xs text-gray-700">
+                {topic.name}
+              </span>
+            )}
           </div>
-        </div>
-      </div>
-
-      {/* Back Button */}
-      <div className="bg-white py-6">
-        <div className="max-w-7xl mx-auto px-4">
-          <Button onClick={handleBack} className="bg-gray-900 hover:bg-gray-800 text-lg px-6 py-3">
-            Back
-          </Button>
-        </div>
-      </div>
-
-      {/* Similar Resources */}
-      <div className="bg-white py-8">
-        <div className="max-w-7xl mx-auto px-4">
-          <h1 className="text-3xl font-bold mb-6">Similar Resources</h1>
-          {exactTagResources.length === 0 ? (
-            <div className="text-center py-12">
-              <p className="text-gray-600">No similar resources found</p>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {exactTagResources.slice(0, 12).map((similarResource: any, index: number) => {
-                const parsedSimilarTags = parseJsonSafely(similarResource.tags, []);
-                const parsedSimilarFileUrls = parseJsonSafely(similarResource.file_urls, []);
-                
-                const processedResource = {
-                  ...similarResource,
-                  tags: parsedSimilarTags,
-                  file_urls: parsedSimilarFileUrls
-                };
-
-                                 return (
-                   <Card key={index} className="h-full flex flex-col overflow-hidden">
-                     <Thumbnail resource={processedResource} />
-                     <CardHeader className="pb-2 flex-shrink-0">
-                       <CardTitle className="text-base line-clamp-2 min-h-[2.5rem]">{processedResource.title}</CardTitle>
-                     </CardHeader>
-                     <CardContent className="pt-0 flex flex-col flex-1">
-                       <p className="text-gray-600 text-sm mb-3 line-clamp-2 flex-1 min-h-[2.5rem]">
-                         {processedResource.description?.slice(0, 60)}...
-                       </p>
-
-                       {/* Tags */}
-                       <div className="mb-3 min-h-[1.5rem] flex items-start flex-shrink-0">
-                         {processedResource.tags && Array.isArray(processedResource.tags) && processedResource.tags.length > 0 ? (
-                           <div className="flex flex-wrap gap-1">
-                             {processedResource.tags.slice(0, 3).map((tag: string, tagIndex: number) => {
-                               const colors = [
-                                 "bg-blue-100 text-blue-800 border-blue-200",
-                                 "bg-green-100 text-green-800 border-green-200", 
-                                 "bg-yellow-100 text-yellow-800 border-yellow-200"
-                               ];
-                               const displayTag = tag.length > 12 ? `${tag.slice(0, 9)}...` : tag;
-                               return (
-                                 <Badge
-                                   key={tagIndex}
-                                   variant="outline"
-                                   className={`text-xs ${colors[tagIndex % 3]}`}
-                                   title={tag.length > 12 ? tag : undefined}
-                                 >
-                                   {displayTag}
-                                 </Badge>
-                               );
-                             })}
-                             {processedResource.tags.length > 3 && (
-                               <Badge variant="outline" className="text-xs">
-                                 +{processedResource.tags.length - 3}
-                               </Badge>
-                             )}
-                           </div>
-                         ) : (
-                           <div></div>
-                         )}
-                       </div>
-
-                       <Button 
-                         onClick={() => {
-                           // Preserve the original search state but update the results to include the similar resources
-                           // This ensures the user can navigate back to their original search context
-                           const newSearchState = { 
-                             ...searchState, 
-                             results: exactTagResources,
-                             // Keep the original search context for navigation back
-                             originalResults: searchState?.results || []
-                           };
-                           sessionStorage.setItem('resourceSearchState', JSON.stringify(newSearchState));
-                           router.push(`/resource-view?id=${encodeURIComponent(processedResource.id || '')}`);
-                         }}
-                         className="w-full bg-gray-900 hover:bg-gray-800 flex-shrink-0"
-                       >
-                         View Resource
-                       </Button>
-                     </CardContent>
-                   </Card>
-                 );
-              })}
+          <h1 className="text-2xl font-bold tracking-tight text-gray-900 sm:text-3xl">{resource.title}</h1>
+          {resource.description && <p className="mt-2 max-w-3xl text-gray-600">{resource.description}</p>}
+          {resource.tags.length > 0 && (
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              {resource.tags.map((t) => (
+                <span key={t} className="rounded-md bg-gray-100 px-2 py-0.5 text-xs text-gray-700">
+                  {t}
+                </span>
+              ))}
             </div>
           )}
         </div>
-      </div>
 
+        <div className="flex w-full gap-2 sm:w-auto">
+          {view && (
+            <Button asChild className="flex-1 rounded-full bg-gray-900 hover:bg-gray-800 sm:flex-none">
+              <a href={view.open} target="_blank" rel="noopener noreferrer">
+                <ExternalLink className="h-4 w-4" />
+                {files.length > 1 ? `Open file ${active + 1}` : "Open / Download"}
+              </a>
+            </Button>
+          )}
+          <Button variant="outline" onClick={share} className="flex-1 rounded-full sm:flex-none">
+            {copied ? <Check className="h-4 w-4" /> : <Link2 className="h-4 w-4" />}
+            {copied ? "Link copied" : "Share"}
+          </Button>
+        </div>
+      </header>
+
+      {(resource.bullet_points?.length ?? 0) > 0 && (
+        <section className="mb-6 rounded-2xl border border-gray-200 bg-white p-5">
+          <h2 className="mb-2 font-semibold text-gray-900">What&apos;s inside</h2>
+          <ul className="list-disc space-y-1 pl-5 text-gray-700">
+            {resource.bullet_points!.map((p, i) => (
+              <li key={i}>{p}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <section aria-label="Preview" className="mb-10 rounded-2xl border border-gray-200 bg-white p-2 sm:p-4">
+        {files.length > 1 && (
+          <div role="tablist" className="mb-3 flex flex-wrap gap-1.5 p-1">
+            {files.map((_, i) => (
+              <button
+                key={i}
+                role="tab"
+                aria-selected={i === active}
+                onClick={() => setActive(i)}
+                className={cn(
+                  "rounded-full border px-3 py-1 text-sm",
+                  i === active ? "border-gray-900 bg-gray-900 text-white" : "border-gray-200 text-gray-700 hover:bg-gray-50",
+                )}
+              >
+                File {i + 1}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {!view ? (
+          <p className="p-8 text-center text-gray-500">No file is attached to this resource yet.</p>
+        ) : view.embed ? (
+          <>
+            <iframe
+              key={view.embed}
+              src={view.embed}
+              title={resource.title}
+              className="h-[70vh] min-h-[420px] w-full rounded-xl bg-gray-100 sm:h-[80vh]"
+            />
+            <p className="mt-3 text-center text-sm text-gray-500 sm:hidden">
+              Preview not loading?{" "}
+              <a href={view.open} target="_blank" rel="noopener noreferrer" className="text-blue-700 underline">
+                Open the file
+              </a>
+            </p>
+          </>
+        ) : (
+          <div className="rounded-xl bg-gray-50 p-10 text-center">
+            <p className="mb-4 text-gray-600">This file can&apos;t be previewed here, but you can open it directly.</p>
+            <Button asChild className="bg-gray-900 hover:bg-gray-800">
+              <a href={view.open} target="_blank" rel="noopener noreferrer">
+                <ExternalLink className="h-4 w-4" /> Open in a new tab
+              </a>
+            </Button>
+          </div>
+        )}
+
+        {files.length > 1 && (
+          <div className="mt-3 flex items-center justify-center gap-4 text-sm text-gray-500">
+            <Button variant="outline" size="sm" disabled={active === 0} onClick={() => setActive((a) => a - 1)}>
+              <ChevronLeft className="h-4 w-4" /> Previous
+            </Button>
+            {active + 1} / {files.length}
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={active === files.length - 1}
+              onClick={() => setActive((a) => a + 1)}
+            >
+              Next <ChevronRight className="h-4 w-4" />
+            </Button>
+          </div>
+        )}
+      </section>
+
+      {related.length > 0 && topic && (
+        <section>
+          <div className="mb-3 flex items-baseline justify-between gap-4">
+            <h2 className="text-lg font-semibold text-gray-900">More {topic.name}</h2>
+            <Link href={subjectHref} className="inline-flex items-center gap-1 text-sm text-blue-700 hover:underline">
+              See all <ArrowRight className="h-4 w-4" />
+            </Link>
+          </div>
+          <div className="grid grid-cols-2 gap-3 sm:gap-4 md:grid-cols-3 lg:grid-cols-4">
+            {related.map((r) => (
+              <ResourceCard key={r.id} resource={r} showTopic={false} />
+            ))}
+          </div>
+        </section>
+      )}
+    </Shell>
+  );
+}
+
+function Shell({ children }: { children: ReactNode }) {
+  return (
+    <div className="min-h-screen bg-gray-50">
+      <Navbar />
+      <main className="mx-auto max-w-6xl px-4 pb-16 pt-6 sm:px-6 sm:pt-8">{children}</main>
       <Footer />
     </div>
   );
-};
+}
 
-const ResourceView: React.FC = () => {
+function Notice({ icon, title, text, children }: { icon: ReactNode; title: string; text: string; children: ReactNode }) {
   return (
-    <Suspense fallback={
-      <div className="min-h-screen bg-gray-100 flex items-center justify-center">
-        <div className="text-center">
-          <div className="w-8 h-8 border-4 border-gray-300 border-t-gray-900 rounded-full animate-spin mx-auto mb-4"></div>
-          <p className="text-gray-600">Loading...</p>
+    <div className="rounded-2xl border border-dashed border-gray-300 bg-white px-6 py-12 text-center">
+      <div className="mx-auto mb-4 grid h-16 w-16 place-items-center rounded-full bg-gray-100 text-gray-600">{icon}</div>
+      <h2 className="text-xl font-semibold text-gray-900">{title}</h2>
+      <p className="mx-auto mb-5 mt-1.5 max-w-md text-gray-500">{text}</p>
+      {children}
+    </div>
+  );
+}
+
+export default function ResourceViewPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-screen items-center justify-center bg-gray-50">
+          <Loader2 className="h-8 w-8 animate-spin text-gray-400" />
         </div>
-      </div>
-    }>
-      <ResourceViewContent />
+      }
+    >
+      <ResourceView />
     </Suspense>
   );
-};
-
-export default ResourceView;
+}
