@@ -55,7 +55,8 @@ export const YEARS: YearInfo[] = [
 ];
 
 /** Which resource types exist for a year. Everything else shows as "Soon". */
-export const typesForYear = (year: YearInfo): TypeSlug[] => (year.slug === "1" ? ["ct", "sem"] : ["sem"]);
+// Sem papers first: that's where almost all the papers are.
+export const typesForYear = (year: YearInfo): TypeSlug[] => (year.slug === "1" ? ["sem", "ct"] : ["sem"]);
 
 export const yearFromParam = (raw: string | null | undefined): YearInfo =>
   YEARS.find((y) => y.slug === raw || y.value.toLowerCase() === (raw ?? "").toLowerCase()) ?? YEARS[0];
@@ -172,53 +173,154 @@ export const topicOf = (r: Resource): Topic => {
   return { name: "Other", kind: "subject" };
 };
 
-const SHORT_NAMES: Record<string, string> = {
-  "Semiconductor Physics and Computational Methods": "Semiconductor Physics",
-  "Advanced Calculus and Complex Analysis": "Advanced Calculus",
-  "Object Oriented Design and Programming": "OODP",
-  "Programming for Problem Solving": "PPS",
-  "Electrical and Electronics Engineering": "BEEE",
-  "Basic Electrical and Electronics Engineering": "BEEE",
-  "Introduction to Computational Biology": "Computational Biology",
-  "Calculus and Linear Algebra": "Calculus & Linear Algebra",
-  "Data Structures and Algorithms": "DSA",
-  "Design and Analysis of Algorithms": "DAA",
-  "Database Management Systems": "DBMS",
-  "Operating Systems": "OS",
-  "Computer Organization and Architecture": "COA",
-};
-
-/** Short label for chips; the full name stays in tooltips and headings. */
-export const shortName = (subject: string) => SHORT_NAMES[subject] ?? subject;
-
 /* ------------------------------------------------------------------ */
-/* Search                                                              */
+/* Subjects                                                            */
 /* ------------------------------------------------------------------ */
 
-export const normalise = (s: string) =>
-  s
+/** Same subject written differently ("…Raspberry PI" / "…Raspberry Pi") gets one key. */
+export const subjectKey = (name: string) =>
+  name
     .toLowerCase()
     .normalize("NFKD")
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
-    .replace(/\s+/g, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
 
-export const haystackOf = (r: Resource) =>
-  normalise(
-    [r.title, r.subject, r.elective, SHORT_NAMES[r.subject ?? ""], SHORT_NAMES[r.elective ?? ""], r.description, ...r.tags]
-      .filter(Boolean)
-      .join(" "),
-  );
+export interface Subject {
+  key: string;
+  name: string;
+  semester: number | null;
+  papers: Resource[]; // newest first
+}
 
-/** Every typed word has to appear somewhere in the resource. */
-export const matchesQuery = (haystack: string, query: string) =>
-  normalise(query)
+const semesterOf = (r: Resource): number | null => {
+  for (const t of r.tags) {
+    const m = t.match(/^semester\s*(\d+)/i);
+    if (m) return Number(m[1]);
+  }
+  return null;
+};
+
+/** Group papers by subject, merging spelling variants, newest papers first. */
+export const groupSubjects = (resources: Resource[]): Subject[] => {
+  const map = new Map<string, { names: Map<string, number>; semester: number | null; papers: Resource[] }>();
+  for (const r of resources) {
+    const name = topicOf(r).name;
+    const key = subjectKey(name);
+    const entry = map.get(key) ?? { names: new Map<string, number>(), semester: null as number | null, papers: [] as Resource[] };
+    entry.names.set(name, (entry.names.get(name) ?? 0) + 1);
+    entry.semester ??= semesterOf(r);
+    entry.papers.push(r);
+    map.set(key, entry);
+  }
+  return [...map.entries()]
+    .map(([key, e]) => ({
+      key,
+      // The most common spelling wins.
+      name: [...e.names.entries()].sort((a, b) => b[1] - a[1])[0][0],
+      semester: e.semester,
+      papers: e.papers.sort(compareNewestFirst),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+};
+
+/* ------------------------------------------------------------------ */
+/* Subject search                                                      */
+/* ------------------------------------------------------------------ */
+
+const STOP_WORDS = new Set(["and", "of", "in", "the", "for", "to", "using", "with", "its", "on", "a", "an"]);
+
+/** Common short names students type that the initials alone don't produce. */
+const ALIASES: Record<string, string[]> = {
+  "database management systems": ["dbms"],
+  "electrical and electronics engineering": ["beee", "eee"],
+  "basic electrical and electronics engineering": ["beee"],
+  "operating systems": ["os"],
+  "data structures and algorithms": ["dsa", "ds"],
+  "machine learning": ["ml"],
+  "machine learing": ["ml"],
+  "artificial intelligence": ["ai"],
+  "internet of things": ["iot"],
+  "industrial internet of things": ["iiot"],
+  "computer networks": ["cn"],
+  "semiconductor physics and computational methods": ["spcm", "physics"],
+  "fundamental of economics foe": ["foe", "economics"],
+};
+
+const initialsOf = (key: string) =>
+  key
     .split(" ")
-    .filter(Boolean)
-    .every((w) => haystack.includes(w));
+    .filter((w) => w && !STOP_WORDS.has(w))
+    .map((w) => w[0])
+    .join("");
+
+/**
+ * How well a subject matches what was typed; -1 means no match.
+ * Handles initials ("coa"), known short names ("dbms"), word starts
+ * ("comp org") and plain substrings.
+ */
+export const subjectScore = (subject: Subject, query: string): number => {
+  const q = subjectKey(query);
+  if (!q) return 0;
+  const key = subject.key;
+  const compact = q.replace(/ /g, "");
+  const initials = initialsOf(key);
+  const aliases = ALIASES[key] ?? [];
+
+  if (key === q) return 100;
+  if (aliases.includes(compact) || (compact.length >= 2 && initials === compact)) return 95;
+  if (key.startsWith(q)) return 85;
+  const words = key.split(" ");
+  const parts = q.split(" ");
+  if (parts.every((p) => words.some((w) => w.startsWith(p)))) return 70 - Math.min(words.length, 20);
+  if (compact.length >= 2 && (initials.startsWith(compact) || aliases.some((a) => a.startsWith(compact)))) return 60;
+  if (key.includes(q)) return 40;
+  return -1;
+};
+
+export const searchSubjects = (subjects: Subject[], query: string) =>
+  subjects
+    .map((s) => ({ s, score: subjectScore(s, query) }))
+    .filter((x) => x.score >= 0)
+    .sort((a, b) => b.score - a.score || b.s.papers.length - a.s.papers.length || a.s.name.localeCompare(b.s.name))
+    .map((x) => x.s);
+
+/* ------------------------------------------------------------------ */
+/* Exam sessions ("Nov-2023", "PYQ May 2024")                          */
+/* ------------------------------------------------------------------ */
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+export const examDateOf = (title: string): { year: number; month: number } | null => {
+  const m = title.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[\s\-_/,]*(\d{4})\b/i);
+  if (!m) return null;
+  return { month: MONTHS.indexOf(m[1].toLowerCase()), year: Number(m[2]) };
+};
+
+/** "Nov-2023" → "Nov 2023"; titles that are more than a date stay as they are. */
+export const paperLabel = (r: Resource) => {
+  const d = examDateOf(r.title);
+  if (!d) return r.title;
+  const rest = r.title
+    .replace(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[\s\-_/,]*\d{4}\b/i, "")
+    .replace(/\b(pyq|sem paper|paper)\b/gi, "")
+    .replace(r.subject ? new RegExp(r.subject.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") : /^$/, "")
+    .replace(/[\s\-_]+/g, " ")
+    .trim();
+  const date = `${MONTH_NAMES[d.month]} ${d.year}`;
+  return rest ? `${date} · ${rest}` : date;
+};
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-export const compareTitles = (a: Resource, b: Resource) => collator.compare(a.title, b.title);
+
+export const compareNewestFirst = (a: Resource, b: Resource) => {
+  const da = examDateOf(a.title);
+  const db = examDateOf(b.title);
+  if (da && db) return db.year - da.year || db.month - da.month;
+  if (da) return -1;
+  if (db) return 1;
+  return collator.compare(a.title, b.title);
+};
 
 /* ------------------------------------------------------------------ */
 /* Files                                                               */
@@ -239,5 +341,3 @@ export const viewableOf = (url: string): Viewable => {
   if (url.includes("docs.google.com/gview")) return { embed: null, open: url };
   return { embed: url, open: url };
 };
-
-export const paperNumber = (title: string) => title.match(/\d+/)?.[0] ?? "";
